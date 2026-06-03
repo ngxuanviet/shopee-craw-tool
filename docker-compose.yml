@@ -1,0 +1,11 @@
+services:
+  shopee-product-crawlee:
+    build: .
+    ports:
+      - "3211:3211"
+    volumes:
+      - ./config:/app/config
+    environment:
+      - HOST=0.0.0.0
+      - PORT=3211
+    restart: unless-stopped
