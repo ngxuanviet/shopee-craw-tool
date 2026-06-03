@@ -20,7 +20,7 @@ function loadCookiesFromDisk() {
       console.warn(`[cookies] Không đọc được cookies.json: ${err.message}`);
     }
   } else {
-    console.log(`[cookies] Chưa có file cookies.json — sẽ crawl không cần đăng nhập.`);
+    console.warn(`[cookies] CẢNH BÁO: Chưa có cookies.json — mọi request crawl sẽ bị từ chối (Shopee yêu cầu cookie).`);
   }
 }
 
@@ -120,6 +120,14 @@ fastify.get('/api/product/:shopId/:itemId', {
   const headless = request.query.headless !== 'false';
   const timeout = Number(request.query.timeout) || 30000;
 
+  if (activeCookies.length === 0) {
+    return reply.code(401).send({
+      error: 'NO_COOKIES',
+      code: 'AUTH_ERROR',
+      message: 'Chưa có cookies. Gọi POST /api/cookies để upload cookies đăng nhập.',
+    });
+  }
+
   try {
     const result = await fetchProduct(shopId, itemId, { cookies: activeCookies, headless, timeout });
     return result;
@@ -177,6 +185,14 @@ fastify.post('/api/product/url', {
     });
   }
 
+  if (activeCookies.length === 0) {
+    return reply.code(401).send({
+      error: 'NO_COOKIES',
+      code: 'AUTH_ERROR',
+      message: 'Chưa có cookies. Gọi POST /api/cookies để upload cookies đăng nhập.',
+    });
+  }
+
   try {
     const result = await fetchProduct(parsed.shopId, parsed.itemId, { cookies: activeCookies, headless, timeout });
     return result;
@@ -198,8 +214,8 @@ fastify.post('/api/product/url', {
 fastify.post('/api/cookies', {
   schema: {
     tags: ['cookies'],
-    summary: 'Cập nhật cookies (tuỳ chọn — dùng nếu cần đăng nhập)',
-    description: 'Nhận mảng cookies export từ Cookie-Editor hoặc DevTools. Không bắt buộc với shopee.vn thường.',
+    summary: 'Cập nhật cookies (bắt buộc — Shopee yêu cầu xác thực)',
+    description: 'Nhận mảng cookies export từ Cookie-Editor hoặc DevTools. Bắt buộc — Shopee trả về 403 nếu thiếu session cookies.',
     body: {
       type: 'array',
       items: cookieItemSchema,
@@ -260,13 +276,14 @@ fastify.delete('/api/cookies', {
         properties: {
           success: { type: 'boolean' },
           message: { type: 'string' },
+          warning: { type: 'string' },
         },
       },
     },
   },
 }, async () => {
   activeCookies = [];
-  return { success: true, message: 'Đã xoá cookies. Crawl sẽ dùng session ẩn danh.' };
+  return { success: true, message: 'Đã xoá cookies.', warning: 'Crawl sẽ thất bại sau khi xóa cookies (Shopee yêu cầu xác thực).' };
 });
 
 // ------- Start -------

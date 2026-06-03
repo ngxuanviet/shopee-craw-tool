@@ -4,12 +4,17 @@ const PRODUCT_PAGE_BASE = 'https://shopee.vn/product';
 const API_URL_PATTERN = /shopee\.vn\/api\/v4\/pdp\/get_pc(\?|$)/;
 
 /**
- * Lấy dữ liệu sản phẩm từ shopee.vn bằng cách intercept API /api/v4/pdp/get_pc
- * @param {string|number} shopId
- * @param {string|number} itemId
- * @param {object} options
+ * Lấy dữ liệu sản phẩm từ shopee.vn.
+ * Chiến lược: load toàn bộ trang như user thật, capture API response thụ động
+ * trong quá trình load — không ngắt ngay khi thấy request.
  */
 export async function fetchProduct(shopId, itemId, { cookies = [], headless = true, timeout = 30000 } = {}) {
+  if (!cookies || cookies.length === 0) {
+    const e = new Error('Cookies là bắt buộc. Shopee trả về 403 khi không có session. Cung cấp cookies đăng nhập hợp lệ.');
+    e.code = 'NO_COOKIES';
+    throw e;
+  }
+
   let browser;
   try {
     browser = await chromium.launch({
@@ -24,17 +29,26 @@ export async function fetchProduct(shopId, itemId, { cookies = [], headless = tr
       timezoneId: 'Asia/Ho_Chi_Minh',
     });
 
-    if (cookies.length > 0) {
-      await context.addCookies(normalizeCookies(cookies));
-    }
+    await context.addCookies(normalizeCookies(cookies));
 
     const page = await context.newPage();
 
-    // Bẫy response trước khi navigate
-    const apiResponsePromise = page.waitForResponse(
-      r => API_URL_PATTERN.test(r.url()) && r.request().method() === 'GET',
-      { timeout }
-    );
+    // Bắt API response thụ động trong khi trang load — không dừng navigation
+    let capturedApiData = null;
+    const apiCaptured = new Promise(resolve => {
+      page.on('response', async response => {
+        if (
+          API_URL_PATTERN.test(response.url()) &&
+          response.request().method() === 'GET' &&
+          capturedApiData === null
+        ) {
+          const status = response.status();
+          const json = status < 400 ? await response.json().catch(() => null) : null;
+          capturedApiData = { status, json };
+          resolve();
+        }
+      });
+    });
 
     const productUrl = `${PRODUCT_PAGE_BASE}/${shopId}/${itemId}`;
     const navRes = await page.goto(productUrl, {
@@ -51,27 +65,34 @@ export async function fetchProduct(shopId, itemId, { cookies = [], headless = tr
 
     checkNavAuth(navRes, page.url());
 
-    let apiRes = await apiResponsePromise.catch(() => null);
+    // Để trang tiếp tục load đến networkidle — như user thật chờ trang xong
+    // Đồng thời chờ API response nếu chưa có
+    await Promise.all([
+      page.waitForLoadState('networkidle', { timeout: 15000 }).catch(() => {}),
+      apiCaptured.catch(() => {}),
+    ]);
 
-    if (!apiRes) {
-      // SPA chưa mount kịp — thử thêm lần nữa sau networkidle
-      const retryPromise = page.waitForResponse(
-        r => API_URL_PATTERN.test(r.url()) && r.request().method() === 'GET',
-        { timeout: 10000 }
-      ).catch(() => null);
-
-      await page.waitForLoadState('networkidle', { timeout: 10000 }).catch(() => {});
-      apiRes = await retryPromise;
-
-      if (!apiRes) {
-        throw new Error(
-          'Trang đã load nhưng không bắt được request tới /api/v4/pdp/get_pc. ' +
-          'Thử --headless false để quan sát.'
-        );
-      }
+    // Nếu SPA chưa mount xong kịp, chờ thêm
+    if (!capturedApiData) {
+      await Promise.race([
+        apiCaptured,
+        page.waitForTimeout(8000),
+      ]);
     }
 
-    return await parseApiResponse(apiRes, shopId, itemId);
+    if (!capturedApiData) {
+      throw new Error(
+        'Trang đã load nhưng không bắt được response từ /api/v4/pdp/get_pc. ' +
+        'Thử --headless false để quan sát.'
+      );
+    }
+
+    // Simulate hành vi user: delay ngẫu nhiên + scroll
+    await page.waitForTimeout(randomBetween(800, 1800));
+    await page.mouse.wheel(0, randomBetween(150, 500));
+    await page.waitForTimeout(randomBetween(400, 900));
+
+    return parseApiData(capturedApiData, shopId, itemId);
 
   } finally {
     if (browser) await browser.close();
@@ -85,13 +106,11 @@ export async function fetchProduct(shopId, itemId, { cookies = [], headless = tr
  *   https://shopee.vn/ten-san-pham-i.1036648426.29514717079
  */
 export function parseShopeeUrl(url) {
-  // Dạng /product/{shopId}/{itemId}
   const productMatch = url.match(/shopee\.vn\/product\/(\d+)\/(\d+)/);
   if (productMatch) {
     return { shopId: productMatch[1], itemId: productMatch[2] };
   }
 
-  // Dạng slug-i.{shopId}.{itemId}
   const slugMatch = url.match(/shopee\.vn\/.+-i\.(\d+)\.(\d+)/);
   if (slugMatch) {
     return { shopId: slugMatch[1], itemId: slugMatch[2] };
@@ -102,9 +121,7 @@ export function parseShopeeUrl(url) {
 
 // ─── Helpers ─────────────────────────────────────────────────────────────────
 
-async function parseApiResponse(apiRes, shopId, itemId) {
-  const status = apiRes.status();
-
+function parseApiData({ status, json }, shopId, itemId) {
   if (status === 401 || status === 403) {
     const e = new Error(`API trả về HTTP ${status} — Có thể bị block hoặc cần đăng nhập`);
     e.code = 'AUTH_ERROR';
@@ -117,18 +134,25 @@ async function parseApiResponse(apiRes, shopId, itemId) {
     throw e;
   }
 
-  const json = await apiRes.json().catch(() => {
+  if (!json) {
     throw new Error('Không parse được JSON từ response API');
-  });
+  }
 
-  if (json.code === 4 || json.code === 401 || json.code === 403) {
-    const e = new Error(`API code=${json.code}: ${json.msg || 'Unauthorized'}`);
+  // Hỗ trợ cả format cũ {code, msg} và format mới {error, error_msg, bff_meta}
+  // Format cũ: success = code === 0
+  // Format mới: success = error === null (hoặc error === 0)
+  const errorCode = json.code ?? json.error;
+  const errorMsg  = json.msg  ?? json.error_msg;
+  const isSuccess = errorCode === 0 || errorCode === null;
+
+  if (errorCode === 4 || errorCode === 401 || errorCode === 403) {
+    const e = new Error(`API code=${errorCode}: ${errorMsg || 'Unauthorized'}`);
     e.code = 'AUTH_ERROR';
     throw e;
   }
 
-  if (json.code !== 0) {
-    const e = new Error(`API code=${json.code}: ${json.msg || 'Unknown error'}`);
+  if (!isSuccess) {
+    const e = new Error(`API code=${errorCode}: ${errorMsg || 'Unknown error'}`);
     e.code = 'API_ERROR';
     throw e;
   }
@@ -147,6 +171,10 @@ function checkNavAuth(navRes, currentUrl) {
     e.code = 'AUTH_ERROR';
     throw e;
   }
+}
+
+function randomBetween(min, max) {
+  return Math.floor(Math.random() * (max - min + 1)) + min;
 }
 
 // ─── Normalize cookies (tương thích Cookie-Editor export) ────────────────────
